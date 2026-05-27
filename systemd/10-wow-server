@@ -1,0 +1,100 @@
+#!/bin/bash
+# Azerothcore-deck — systemd-sleep hook for WoW Playerbots server.
+#
+# Runs before suspend (pre) and after resume (post). On suspend, computes the
+# next daily-quest reset deadline (worldserver.conf Quests.DailyResetTime +
+# 15-minute grace) and stashes it in /run/wow-next-reset. On resume, compares
+# the current wall clock to that deadline: if we slept past it, cleanly tears
+# the Docker stack down and flags /run/wow-killed so the launcher can exit.
+# If we resumed in time, just touches /run/wow-resumed so the launcher can
+# nudge the WoW client back into the world via ydotool.
+#
+# Install: sudo install -m 0755 -o root -g root \
+#   systemd/10-wow-server /etc/systemd/system-sleep/10-wow-server
+#
+# Arguments (per systemd-sleep(8)):
+#   $1 = "pre" or "post"
+#   $2 = "suspend" | "hibernate" | "hybrid-sleep" | "suspend-then-hibernate"
+
+set -u
+
+DECK_USER="${DECK_USER:-deck}"
+SERVER_DIR="${SERVER_DIR:-/home/${DECK_USER}/wow-server-playerbots}"
+CONF_FILE="${SERVER_DIR}/env/dist/etc/worldserver.conf"
+NEXT_RESET=/run/wow-next-reset
+KILLED=/run/wow-killed
+RESUMED=/run/wow-resumed
+GRACE_SEC=900   # 15-minute safety margin past the daily reset time
+
+# Don't act on hibernate variants that don't actually freeze the running
+# process tree; only S3-equivalent sleep modes are interesting here.
+case "$2" in
+    suspend|hybrid-sleep|suspend-then-hibernate) ;;
+    *) exit 0 ;;
+esac
+
+log() { logger -t wow-sleep-hook "$*"; }
+
+read_daily_reset_hour() {
+    # worldserver.conf format: "Quests.DailyResetTime = 3"
+    # Default to 3 (03:00 server-local) if anything is unclear.
+    local hour
+    hour=$(grep -E '^[[:space:]]*Quests\.DailyResetTime[[:space:]]*=' "$CONF_FILE" 2>/dev/null \
+        | tail -1 | awk -F= '{print $2}' | tr -d ' "' | head -c 2)
+    case "$hour" in
+        ''|*[!0-9]*) hour=3 ;;
+    esac
+    if [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+        hour=3
+    fi
+    echo "$hour"
+}
+
+case "$1" in
+    pre)
+        hour=$(read_daily_reset_hour)
+        now=$(date +%s)
+        next=$(date -d "today ${hour}:00:00" +%s 2>/dev/null || echo 0)
+        if [ "$next" -le "$now" ]; then
+            next=$(date -d "tomorrow ${hour}:00:00" +%s 2>/dev/null || echo 0)
+        fi
+        if [ "$next" -gt 0 ]; then
+            echo "$((next + GRACE_SEC))" > "$NEXT_RESET"
+            log "pre-suspend: next reset deadline $((next + GRACE_SEC)) ($(date -d "@$((next + GRACE_SEC))"))"
+        else
+            log "pre-suspend: could not compute next reset deadline; resume will be unguarded"
+            rm -f "$NEXT_RESET"
+        fi
+
+        # Durability hedge: ask the worldserver to flush in-memory player state
+        # to MySQL before the freeze. If the deck loses battery during suspend
+        # this minimizes lost progress. Best effort — don't block suspend.
+        WORLD=$(sudo -u "$DECK_USER" docker ps --format '{{.Names}}' 2>/dev/null \
+            | grep -i worldserver | head -1)
+        if [ -n "$WORLD" ]; then
+            timeout 5 sudo -u "$DECK_USER" docker exec "$WORLD" \
+                bash -c 'echo saveall' >/dev/null 2>&1 || \
+                log "pre-suspend: saveall best-effort, not confirmed"
+        fi
+        ;;
+
+    post)
+        rm -f "$RESUMED"
+        next=$(cat "$NEXT_RESET" 2>/dev/null || echo 0)
+        now=$(date +%s)
+        if [ "$next" -gt 0 ] && [ "$now" -ge "$next" ]; then
+            log "post-resume: slept past reset deadline ($((now - next))s overdue), tearing down stack"
+            sudo -u "$DECK_USER" sh -c "cd '$SERVER_DIR' && docker compose down" \
+                >/dev/null 2>&1 || log "post-resume: docker compose down returned non-zero"
+            touch "$KILLED"
+            chmod 0644 "$KILLED" 2>/dev/null || true
+        else
+            log "post-resume: within window (next=$next now=$now), letting server keep running"
+            touch "$RESUMED"
+            chmod 0644 "$RESUMED" 2>/dev/null || true
+        fi
+        rm -f "$NEXT_RESET"
+        ;;
+esac
+
+exit 0

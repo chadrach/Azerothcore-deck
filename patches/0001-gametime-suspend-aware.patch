@@ -1,0 +1,100 @@
+diff --git a/src/server/game/Time/GameTime.cpp b/src/server/game/Time/GameTime.cpp
+index 123b440..b01550a 100644
+--- a/src/server/game/Time/GameTime.cpp
++++ b/src/server/game/Time/GameTime.cpp
+@@ -17,6 +17,11 @@
+ 
+ #include "GameTime.h"
+ #include "Timer.h"
++#include "Log.h"
++
++#if defined(__linux__)
++#include <time.h>
++#endif
+ 
+ namespace GameTime
+ {
+@@ -30,6 +35,50 @@ namespace GameTime
+     SystemTimePoint GameTimeSystemPoint = SystemTimePoint::min();
+     TimePoint GameTimeSteadyPoint = TimePoint::min();
+ 
++    // Suspend-aware time correction (Steam Deck S3 resume).
++    //
++    // Linux's CLOCK_MONOTONIC pauses during system suspend, while CLOCK_BOOTTIME
++    // continues. Their growing delta is exactly the time spent suspended.
++    // We accumulate that delta into SuspendOffset and subtract it from every
++    // wall-clock value the game sees, so respawn timers, mail expiry, daily
++    // and weekly resets, and Playerbots AI tick scheduling all behave as if
++    // the world was paused during sleep.
++    Seconds SuspendOffset = 0s;
++    int64 LastBootMonoDeltaSec = -1;
++
++    static void DetectAndAccumulateSuspendOffset()
++    {
++#if defined(__linux__)
++        struct timespec ts_boot{}, ts_mono{};
++        if (clock_gettime(CLOCK_BOOTTIME, &ts_boot) != 0)
++            return;
++        if (clock_gettime(CLOCK_MONOTONIC, &ts_mono) != 0)
++            return;
++
++        int64 bootMonoDelta =
++            static_cast<int64>(ts_boot.tv_sec) - static_cast<int64>(ts_mono.tv_sec);
++
++        if (LastBootMonoDeltaSec < 0)
++        {
++            LastBootMonoDeltaSec = bootMonoDelta;
++            return;
++        }
++
++        int64 growth = bootMonoDelta - LastBootMonoDeltaSec;
++        LastBootMonoDeltaSec = bootMonoDelta;
++
++        // Ignore noise under 2 seconds (NTP slew, scheduling jitter).
++        // Any real suspend is many seconds at minimum.
++        if (growth > 2)
++        {
++            SuspendOffset += seconds(growth);
++            LOG_INFO("server.world",
++                "Suspend detected: paused for {} seconds. Cumulative offset now {} seconds.",
++                growth, SuspendOffset.count());
++        }
++#endif
++    }
++
+     Seconds GetStartTime()
+     {
+         return StartTime;
+@@ -62,9 +111,11 @@ namespace GameTime
+ 
+     void UpdateGameTimers()
+     {
+-        GameTime = GetEpochTime();
++        DetectAndAccumulateSuspendOffset();
++
++        GameTime = GetEpochTime() - SuspendOffset;
+         GameMSTime = GetTimeMS();
+-        GameTimeSystemPoint = system_clock::now();
++        GameTimeSystemPoint = system_clock::now() - SuspendOffset;
+         GameTimeSteadyPoint = steady_clock::now();
+     }
+ }
+diff --git a/src/server/game/World/World.cpp b/src/server/game/World/World.cpp
+index f873231..79652e3 100644
+--- a/src/server/game/World/World.cpp
++++ b/src/server/game/World/World.cpp
+@@ -1101,6 +1101,14 @@ void World::Update(uint32 diff)
+ {
+     METRIC_TIMER("world_update_time_total");
+ 
++    // Defensive clamp for suspend/resume on Steam Deck. The GameTime offset
++    // (see GameTime::UpdateGameTimers) handles wall-clock-driven scheduling,
++    // but anything that consumes the raw diff (session timeouts, AI ticks,
++    // some timers) is protected from a single huge update by capping diff
++    // at one second per tick. Has no effect on normal ~50ms ticks.
++    if (diff > 1000)
++        diff = 1000;
++
+     ///- Update the game time and check for shutdown time
+     _UpdateGameTime();
+     Seconds currentGameTime = GameTime::GetGameTime();
