@@ -20,14 +20,16 @@ A `World::Update` diff clamp at 1000 ms is added defensively to protect anything
 
 | Path | Purpose |
 |---|---|
-| `bootstrap.sh` | One-shot installer: clones source, applies patches, builds the worldserver, installs the launcher and systemd hook. Run once on a fresh deck. |
+| `bootstrap.sh` | One-shot installer: clones source, applies patches, builds the worldserver, installs the launcher and systemd hook. Run once after the upstream DadsMmoLab `install-wow.sh` has set the deck up (see Install below). |
 | `patches/0001-gametime-suspend-aware.patch` | C++ patch to `src/server/game/Time/GameTime.cpp` (suspend detection + offset) and `src/server/game/World/World.cpp` (diff clamp). Applies cleanly against `mod-playerbots/azerothcore-wotlk` branch `Playerbot`. |
 | `systemd/10-wow-server` | Installed to `/etc/systemd/system-sleep/10-wow-server`. Runs `pre`/`post` around suspend; enforces the daily-reset shutdown cap. |
 | `launcher/wow-playerbots-launcher.sh` | Installed to `~/wow-playerbots-launcher.sh`. Replaces the upstream Dad's MMO Lab launcher with a version that watches for the sleep hook's flags, exits cleanly on long-suspend kill, and drives `ydotool` to dismiss the disconnect dialog and re-enter world on short-suspend resume. |
 
 ## Install
 
-Prerequisites: a deck that has already run the upstream [`install-wow.sh`](https://github.com/DadsMmoLab/dads-mmo-lab/blob/main/guides/wow-wotlk/install-wow.sh) once, so Docker, git, the pacman keyring, and SteamOS dev mode are configured. If you've never run it, run it once (any option) to get the deck into the right state, then remove `~/wow-server-playerbots/` and run this bootstrap.
+**Starting point.** This bootstrap assumes you've already run the upstream DadsMmoLab [`install-wow.sh`](https://github.com/DadsMmoLab/dads-mmo-lab/blob/main/guides/wow-wotlk/install-wow.sh) on your deck **once before**, for any option. We rely on its side effects — Docker installed, git installed, the pacman keyring populated, SteamOS dev mode enabled, sudo password set — but not on its output. If you've never run it, run it once (the lightest option is fine, you don't have to play through it) and then come back here.
+
+**About any existing Playerbots install.** This bootstrap does *not* upgrade or migrate a pre-existing `~/wow-server-playerbots/` from a previous DadsMmoLab Playerbots run. It clones and builds its own copy from scratch against the patched source. If that directory already exists, the bootstrap will detect it and prompt — answer `yes` to remove it and get a clean rebuild. There's no need to manually delete anything first.
 
 ```bash
 git clone https://github.com/chadrach/Azerothcore-deck.git
@@ -53,15 +55,14 @@ After install, verify with these tests in increasing order of confidence:
 
 6. **Long abandonment.** Suspend the deck for a few days. On resume, same path as test 5 — clean shutdown, no respawn storm, no event pile-up. Confirm with `docker ps` that the stack is fully down before relaunching.
 
-## Repository topology
+## How the source is assembled
 
-The plan calls for three repos under your GitHub account, but to keep iteration tight everything currently lives here:
+At install time, `bootstrap.sh` does a fresh `--depth 1` clone of two upstream repos into `~/wow-server-playerbots/`:
 
-- **This repo (`chadrach/Azerothcore-deck`)** — installer, hook, launcher, patches, docs. Run from here.
-- **`chadrach/azerothcore-wotlk` (planned)** — a fork of `mod-playerbots/azerothcore-wotlk` with the contents of `patches/0001-gametime-suspend-aware.patch` applied as a commit on a `Playerbot-suspend-aware` branch. Optional — only needed if you want to upstream the C++ change as a PR. The bootstrap installs patches against the unmodified upstream just fine.
-- **`chadrach/dads-mmo-lab` (planned)** — a fork of `DadsMmoLab/dads-mmo-lab` with the install-script modifications. Optional — `bootstrap.sh` here replaces just the Playerbots path of `install-wow.sh`, so this fork is only needed if you want to upstream the change.
+- `mod-playerbots/azerothcore-wotlk` branch `Playerbot` — the worldserver source.
+- `mod-playerbots/mod-playerbots` branch `master` — the Playerbots module, dropped into `modules/mod-playerbots/`.
 
-Upstreaming: both the C++ patch and the bootstrap-equivalent changes are generally useful for any handheld-AzerothCore user. Worth opening PRs once the implementation is validated on your deck.
+Our patch (`patches/0001-gametime-suspend-aware.patch`) is then applied with `git apply` against that fresh clone before the Docker build kicks off. We do not vendor the upstream source in this repo and we do not maintain forks — every install pulls upstream `HEAD` of the `Playerbot` branch fresh, so upstream bug fixes flow through automatically. If upstream ever drifts to where the patch no longer applies cleanly, the bootstrap fails loudly with a clear message; the troubleshooting section below covers that case.
 
 ## Troubleshooting
 
